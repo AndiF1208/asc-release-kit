@@ -1,12 +1,31 @@
 import io
 import os
+import struct
 import tempfile
 import unittest
+import zlib
 from contextlib import redirect_stdout
 from unittest import mock
 
 from asckit import __main__ as cli
 from asckit import client, screenshots, submit
+
+
+def make_png(path, width, height, alpha=False):
+    """Write a solid-colour PNG; colour type 6 has alpha, 2 does not."""
+    colour = 6 if alpha else 2
+    px = b"\x20\x40\x80\xff" if alpha else b"\x20\x40\x80"
+    raw = b"".join(b"\x00" + px * width for _ in range(height))
+
+    def chunk(tag, payload):
+        return (struct.pack(">I", len(payload)) + tag + payload
+                + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+    with open(path, "wb") as f:
+        f.write(screenshots.PNG_SIGNATURE
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw))
+                + chunk(b"IEND", b""))
 
 
 class ScreenshotCheckTest(unittest.TestCase):
@@ -18,7 +37,7 @@ class ScreenshotCheckTest(unittest.TestCase):
 
     def png(self, name, w, h, alpha=False):
         path = os.path.join(self.dir.name, name)
-        screenshots.make_test_png(path, w, h, alpha)
+        make_png(path, w, h, alpha)
         return path
 
     def test_accepted_size_without_alpha_passes(self):
@@ -119,6 +138,160 @@ class CliTest(unittest.TestCase):
         text = client.redact("Authorization: Bearer abc.def.ghi and eyJa.eyJb.sig")
         self.assertNotIn("abc.def.ghi", text)
         self.assertNotIn("eyJa.eyJb.sig", text)
+
+    def test_redact_strips_signed_url_query(self):
+        text = client.redact("PUT https://upload.example.com/a/b?X-Sig=secret&e=1 failed")
+        self.assertNotIn("secret", text)
+        self.assertIn("https://upload.example.com/a/b", text)
+
+    def test_foreign_absolute_url_is_refused_before_signing(self):
+        with mock.patch.object(client, "headers") as hdr:
+            for url in ("https://example.com/v1/apps",
+                        "https://api.appstoreconnect.apple.com.example.com/v1/apps",
+                        "http://api.appstoreconnect.apple.com/v1/apps"):
+                with self.assertRaises(RuntimeError):
+                    client.request("GET", url)
+            hdr.assert_not_called()
+
+
+class PngStructureTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "x.png")
+        make_png(self.path, 1242, 2208)
+        with open(self.path, "rb") as f:
+            self.good = f.read()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def test_truncated_ihdr_is_a_problem_not_a_crash(self):
+        self.write(self.good[:20])
+        self.assertEqual(len(screenshots.check(self.path)), 1)
+
+    def test_missing_image_data_is_reported(self):
+        ihdr_end = 8 + 12 + 13
+        iend = self.good[-12:]
+        self.write(self.good[:ihdr_end] + iend)
+        self.assertEqual(screenshots.check(self.path), ["PNG has no image data"])
+
+    def test_missing_iend_is_reported(self):
+        self.write(self.good[:-12])
+        self.assertIn("IEND", screenshots.check(self.path)[0])
+
+    def test_skip_check_still_refuses_malformed_png(self):
+        self.write(self.good[:20])
+        with mock.patch.object(client, "request") as req:
+            with self.assertRaises(SystemExit):
+                screenshots.upload("iap", "123", self.path, check_file=False)
+            req.assert_not_called()
+
+
+def complete(*_args, **_kwargs):
+    return {"data": {"id": "x", "attributes": {"assetDeliveryState": {"state": "COMPLETE"}}}}
+
+
+class UploadTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "ok.png")
+        make_png(self.path, 1242, 2208)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_upload_polls_the_new_asset(self):
+        with mock.patch.object(screenshots.versions, "upload_legacy_screenshot",
+                               return_value="new1"), \
+                mock.patch.object(screenshots.time, "sleep"), \
+                mock.patch.object(client, "get", side_effect=complete) as get, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(screenshots.upload("iap", "p1", self.path), "new1")
+        get.assert_called_with("/v1/inAppPurchaseAppStoreReviewScreenshots/new1")
+
+    def test_pending_asset_is_not_reported_as_success(self):
+        pending = {"data": {"attributes": {"assetDeliveryState": {"state": "UPLOAD_COMPLETE"}}}}
+        with mock.patch.object(screenshots.versions, "upload_legacy_screenshot",
+                               return_value="new1"), \
+                mock.patch.object(screenshots.time, "sleep"), \
+                mock.patch.object(client, "get", return_value=pending), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                screenshots.upload("iap", "p1", self.path)
+        self.assertIn("new1", str(ctx.exception))
+
+    def test_subscription_uses_review_screenshot_resource(self):
+        def request(method, url, body=None, params=None):
+            if method == "GET":
+                return 404, "not found"
+            if method == "POST":
+                return 201, {"data": {"id": "shot1", "attributes": {"uploadOperations": []}}}
+            return 200, {"data": {"id": "shot1"}}
+
+        with mock.patch.object(client, "request", side_effect=request) as req, \
+                mock.patch.object(screenshots.time, "sleep"), \
+                mock.patch.object(client, "get", side_effect=complete) as get, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(screenshots.upload("sub", "s1", self.path), "shot1")
+        urls = [c.args[1] for c in req.call_args_list]
+        self.assertIn("/v1/subscriptionAppStoreReviewScreenshots", urls)
+        self.assertFalse(any("subscriptionImages" in u for u in urls))
+        get.assert_called_with("/v1/subscriptionAppStoreReviewScreenshots/shot1")
+
+    def test_failed_delete_stops_before_upload(self):
+        def request(method, url, body=None, params=None):
+            if method == "GET":
+                return 200, {"data": {"id": "old1"}}
+            return 500, "server error"
+
+        with mock.patch.object(client, "request", side_effect=request) as req, \
+                redirect_stdout(io.StringIO()), mock.patch.object(client, "warn"):
+            with self.assertRaises(SystemExit):
+                screenshots.versions.delete_existing("sub", "s1")
+        self.assertNotIn("POST", [c.args[0] for c in req.call_args_list])
+
+
+class SubmitWriteTest(unittest.TestCase):
+    def test_failed_group_attach_stops_before_submit(self):
+        products = {"ready_iaps": [], "ready_subs": [], "group_ids": ["g1"], "blocking": []}
+        with mock.patch.object(client, "request",
+                               return_value=(201, {"data": {"id": "item1"}})) as req, \
+                mock.patch.object(submit.versions, "attach_version_item",
+                                  return_value=(409, "conflict")), \
+                mock.patch.object(client, "get_all",
+                                  return_value={"data": [{"id": "item1"}]}), \
+                redirect_stdout(io.StringIO()) as out:
+            code = submit._fill_and_submit("sub1", "v1", products, [("g1", "gv1")],
+                                           "MANUAL", None)
+        self.assertEqual(code, 3)
+        self.assertNotIn("PATCH", [c.args[0] for c in req.call_args_list])
+        self.assertIn("sub1", out.getvalue())
+
+    def test_failed_cancel_stops(self):
+        with mock.patch.object(client, "request", return_value=(409, "conflict")):
+            with self.assertRaises(SystemExit):
+                submit.cancel_and_wait("s1")
+
+    def test_only_submissions_of_this_version_are_stuck(self):
+        def linked(vid):
+            return {"appStoreVersionForReview": {"data": {"id": vid} if vid else None}}
+        data = {"data": [{"id": "a", "relationships": linked("v1")},
+                         {"id": "b", "relationships": linked("v2")},
+                         {"id": "c", "relationships": linked(None)}]}
+        with mock.patch.object(client, "get", return_value=data):
+            self.assertEqual(submit.stuck_submissions("1", "IOS", "v1"), ["a"])
+
+    def test_release_date_compares_instants(self):
+        data = {"data": {"attributes": {"releaseType": "SCHEDULED",
+                                        "earliestReleaseDate": "2026-12-01T09:00:00+00:00"}}}
+        with mock.patch.object(client, "get", return_value=data):
+            submit.check_release_type("v1", "SCHEDULED", "2026-12-01T09:00:00Z")
+            with self.assertRaises(SystemExit):
+                submit.check_release_type("v1", "SCHEDULED", "2026-12-01T10:00:00Z")
 
 
 if __name__ == "__main__":

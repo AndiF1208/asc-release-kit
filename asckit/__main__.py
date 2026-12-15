@@ -6,6 +6,8 @@ Run `python -m asckit <command> --help` for details on each command.
 import argparse
 import sys
 
+import requests
+
 from . import client, screenshots, submit, versions
 
 ATTENTION_STATES = {"UNRESOLVED_ISSUES", "REJECTED", "METADATA_REJECTED",
@@ -43,12 +45,15 @@ def cmd_products(args):
             print("  (no in-app purchases)")
         for kind, pid, a in rows:
             state = a.get("state")
-            slot, data = versions.get_review_screenshot(kind, pid)
-            shot, _errors = versions.delivery_state(data)
-            shot = f"{shot} ({slot})" if data else "MISSING"
+            data = versions.get_review_screenshot(kind, pid)
+            shot_state, _errors = versions.delivery_state(data)
+            shot = shot_state if data else "MISSING"
             verdict = submit.classify(state)
-            bad += verdict == "blocking" or not data
-            print(f"  [{kind}] {str(a.get('productId')):<40} {str(state):<24} screenshot: {shot}")
+            # A product going into the next submission needs a processed
+            # review screenshot; approved products are left alone.
+            bad += verdict == "blocking" or (verdict == "ready" and shot_state != "COMPLETE")
+            print(f"  [{kind}] {pid:<12} {str(a.get('productId')):<40} "
+                  f"{str(state):<24} screenshot: {shot}")
     return 1 if bad else 0
 
 
@@ -63,28 +68,43 @@ def cmd_check(args):
 
 def cmd_upload(args):
     new_id = screenshots.upload(args.kind, args.product_id, args.png,
-                                slot=args.slot, check_file=not args.skip_check)
+                                check_file=not args.skip_check)
     print(f"done: {new_id}")
     return 0
 
 
+def _newest(rows, date_key):
+    """Row with the latest ISO date attribute (rows without a date sort first)."""
+    def key(row):
+        date = submit.instant(row["attributes"].get(date_key))
+        return date is not None, date
+    return max(rows, key=key, default=None)
+
+
 def cmd_status(args):
     attention = []
-    print(f"{'app':<28} {'version':<10} {'state':<28} last submission")
+    print(f"{'app':<24} {'platform':<10} {'version':<10} {'state':<26} last submission")
     for name, app_id in _app_ids(args.app_ids):
-        ver = client.get(f"/apps/{app_id}/appStoreVersions?limit=1").get("data") or []
-        va = ver[0]["attributes"] if ver else {}
-        subs = client.get(f"/reviewSubmissions?filter[app]={app_id}&limit=5").get("data") or []
-        last = subs[0] if subs else None
-        last_txt = (f"{last['attributes'].get('state')} {last['id']}" if last
-                    else "(none)")
-        print(f"{name[:27]:<28} {va.get('versionString', ''):<10} "
-              f"{va.get('appStoreState', '?'):<28} {last_txt}")
-        if va.get("appStoreState") in ATTENTION_STATES or (
-                last and last["attributes"].get("state") in ATTENTION_STATES):
-            attention.append(name)
+        vers = client.get_all(f"/apps/{app_id}/appStoreVersions", {"limit": 200})["data"]
+        subs = client.get_all("/reviewSubmissions",
+                              {"filter[app]": app_id, "limit": 200})["data"]
+        platforms = sorted({r["attributes"].get("platform") for r in vers + subs}, key=str)
+        if not platforms:
+            print(f"{name[:23]:<24} (no versions)")
+        for platform in platforms:
+            va = (_newest([v for v in vers if v["attributes"].get("platform") == platform],
+                          "createdDate") or {}).get("attributes", {})
+            mine = [s for s in subs if s["attributes"].get("platform") == platform]
+            last = _newest(mine, "submittedDate")
+            last_txt = f"{last['attributes'].get('state')} {last['id']}" if last else "(none)"
+            print(f"{name[:23]:<24} {str(platform):<10} {va.get('versionString', ''):<10} "
+                  f"{va.get('appStoreState', '?'):<26} {last_txt}")
+            stuck = [s["id"] for s in mine if s["attributes"].get("state") in ATTENTION_STATES]
+            if va.get("appStoreState") in ATTENTION_STATES or stuck:
+                attention.append(f"{name} {platform}"
+                                 + (f" (submission {', '.join(stuck)})" if stuck else ""))
     if attention:
-        print("\nneeds attention: " + ", ".join(attention))
+        print("\nneeds attention: " + "; ".join(attention))
         print("The API does not expose rejection text; read it in App Store "
               "Connect under App Review.")
     return 0
@@ -127,7 +147,6 @@ def build_parser():
     s.add_argument("kind", choices=("iap", "sub"))
     s.add_argument("product_id", help="App Store Connect ID of the IAP or subscription")
     s.add_argument("png")
-    s.add_argument("--slot", choices=("auto", "version", "legacy"), default="auto")
     s.add_argument("--skip-check", action="store_true",
                    help="upload even if the offline size/alpha check fails")
     s.set_defaults(func=cmd_upload, online=True)
@@ -158,6 +177,10 @@ def main(argv=None):
         client.check_config()
     try:
         return args.func(args)
+    except requests.RequestException as exc:
+        print(f"API request failed ({type(exc).__name__}); verify any changes "
+              "in App Store Connect before retrying", file=sys.stderr)
+        return 1
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

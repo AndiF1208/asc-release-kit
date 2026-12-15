@@ -62,12 +62,21 @@ def headers():
 
 
 def request(method, url, body=None, params=None):
-    """Send one API request. Returns (status_code, parsed_json_or_text)."""
+    """Send one API request. Returns (status_code, parsed_json_or_text).
+
+    Relative paths go to the App Store Connect API. Absolute URLs (pagination
+    and relationship links) must point there too: the bearer token is never
+    sent anywhere else.
+    """
+    if url.startswith(("http://", "https://")):
+        if not url.startswith(BASE + "/"):
+            raise RuntimeError("refusing to send credentials to a URL outside "
+                               f"{BASE}: {redact(url)}")
+    else:
+        url = (BASE if url.startswith(("/v1/", "/v2/")) else API) + url
     hdr = headers()
     if body is not None:
         hdr["Content-Type"] = "application/json"
-    if not url.startswith("http"):
-        url = (BASE if url.startswith(("/v1/", "/v2/")) else API) + url
     r = requests.request(method, url, headers=hdr, params=params, timeout=30,
                          data=json.dumps(body) if body is not None else None)
     if r.text and r.status_code < 400:
@@ -97,10 +106,11 @@ def get_all(url, params=None):
 
 
 def redact(text):
-    """Strip anything that looks like a bearer token from an error message."""
+    """Strip bearer tokens and signed URL query strings from an error message."""
     text = text if isinstance(text, str) else json.dumps(text)
     text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [removed]", text)
-    return re.sub(r"\beyJ[\w-]*\.[\w-]+\.[\w-]+", "[removed]", text)
+    text = re.sub(r"\beyJ[\w-]*\.[\w-]+\.[\w-]+", "[removed]", text)
+    return re.sub(r"(https?://[^\s?\"']+)\?[^\s\"']*", r"\1?[removed]", text)
 
 
 def error_detail(body):
