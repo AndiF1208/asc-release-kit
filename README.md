@@ -1,5 +1,7 @@
 # asc-release-kit: App Store Connect submission automation for iOS apps
 
+[![CI](https://github.com/AndiF1208/asc-release-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/AndiF1208/asc-release-kit/actions/workflows/ci.yml)
+
 **Submit an iOS app version together with all of its in-app purchases and
 subscriptions, fix IAP review screenshot `IMAGE_INCORRECT_DIMENSIONS` errors,
 and clear stuck or rejected review submissions from the command line, using
