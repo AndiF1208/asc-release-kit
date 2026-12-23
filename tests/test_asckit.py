@@ -86,6 +86,7 @@ def fake_get_all(url, params=None):
             {"id": "i2", "attributes": {"productId": "old", "state": "READY_FOR_SALE"}},
             {"id": "i3", "attributes": {"productId": "tips", "state": "MISSING_METADATA"}},
         ],
+        "/reviewSubmissions": [],
         "/apps/1/subscriptionGroups": [{"id": "g1", "attributes": {}}],
         "/subscriptionGroups/g1/subscriptions": [
             {"id": "s1", "attributes": {"productId": "monthly", "state": "REJECTED"}},
@@ -292,6 +293,77 @@ class SubmitWriteTest(unittest.TestCase):
             submit.check_release_type("v1", "SCHEDULED", "2026-12-01T09:00:00Z")
             with self.assertRaises(SystemExit):
                 submit.check_release_type("v1", "SCHEDULED", "2026-12-01T10:00:00Z")
+
+
+class ResubmitTest(unittest.TestCase):
+    """submit.run() while a rejected submission "old" still holds the version."""
+
+    def resubmit(self, before, after, group_before="REJECTED", dry_run=False):
+        """Product i1 and group g1 change state once "old" is cancelled."""
+        self.writes, cancelled = [], []
+
+        def get_all(url, params=None):
+            if url == "/reviewSubmissions":
+                stuck = params["filter[state]"] == "UNRESOLVED_ISSUES"
+                return {"data": [{"id": "old", "relationships": {"appStoreVersionForReview": {
+                    "data": {"id": "v1"}}}}] if stuck else []}
+            return {"data": {
+                "/apps/1/inAppPurchasesV2": [{"id": "i1", "attributes": {
+                    "productId": "pro", "state": after if cancelled else before}}],
+                "/apps/1/subscriptionGroups": [{"id": "g1", "attributes": {}}],
+                "/subscriptionGroups/g1/subscriptions": [],
+                "/reviewSubmissions/new/items": [
+                    {"id": f"item-{v}", "attributes": {"state": "READY_FOR_REVIEW"}}
+                    for v in self.items()],
+            }[url]}
+
+        def request(method, url, body=None, params=None):
+            if method == "GET":
+                state = "REJECTED" if cancelled else group_before
+                return 200, {"data": [{"id": "gv1" if "Groups" in url else "iv1",
+                                       "attributes": {"state": state}}]}
+            self.writes.append((method, url, body))
+            new_id = f"item-{self.items()[-1]}" if url.endswith("Items") else "new"
+            return 200, {"data": {"id": new_id}}
+
+        version = {"id": "v1", "attributes": {
+            "versionString": "1.0", "platform": "IOS", "appStoreState": "REJECTED"}}
+        with mock.patch.object(client, "get_all", side_effect=get_all), \
+                mock.patch.object(client, "request", side_effect=request), \
+                mock.patch.object(submit, "select_version", return_value=version), \
+                mock.patch.object(submit, "check_release_type"), \
+                mock.patch.object(submit, "find_build",
+                                  return_value={"id": "b1", "attributes": {"version": "7"}}), \
+                mock.patch.object(submit, "cancel_and_wait", side_effect=cancelled.append), \
+                redirect_stdout(io.StringIO()) as out:
+            code = submit.run("1", "MANUAL", dry_run=dry_run)
+        self.assertEqual(cancelled, [] if dry_run else ["old"])
+        return code, out.getvalue()
+
+    def items(self):
+        """IDs of the versions added to the new submission."""
+        return [rel["data"]["id"] for _, url, body in self.writes if url.endswith("Items")
+                for name, rel in body["data"]["relationships"].items()
+                if name != "reviewSubmission"]
+
+    def test_accepted_items_are_submitted_again(self):
+        code, _ = self.resubmit("WAITING_FOR_REVIEW", "READY_TO_SUBMIT", "ACCEPTED")
+        self.assertEqual((code, self.items()), (0, ["v1", "iv1", "gv1"]))
+
+    def test_pending_binary_approval_does_not_stop_a_resubmit(self):
+        code, _ = self.resubmit("PENDING_BINARY_APPROVAL", "READY_TO_SUBMIT")
+        self.assertEqual((code, self.items()), (0, ["v1", "iv1", "gv1"]))
+
+    def test_product_blocking_after_cancel_stops_before_new_submission(self):
+        code, out = self.resubmit("APPROVED", "MISSING_METADATA")
+        self.assertEqual(code, 2)
+        self.assertNotIn("/v1/reviewSubmissions", [url for _, url, _ in self.writes])
+        self.assertIn("submission old was cancelled", out)
+
+    def test_dry_run_promises_no_item_count_before_a_cancel(self):
+        code, out = self.resubmit("APPROVED", "READY_TO_SUBMIT", dry_run=True)
+        self.assertEqual((code, self.writes), (0, []))
+        self.assertNotIn("item(s)", out)
 
 
 if __name__ == "__main__":

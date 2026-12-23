@@ -10,7 +10,8 @@ ready product into the same review submission as the version:
  4. audit every IAP and subscription; abort if one is not submittable
  5. stop if an open draft submission already exists for the platform
  6. attach the build and cancel a stuck UNRESOLVED_ISSUES submission of
-    this version
+    this version, then repeat step 4: products Apple had accepted in the
+    cancelled submission must be submitted again
  7. create a fresh review submission with the version plus every ready IAP
     version, subscription version and editable subscription-group version
  8. verify every added item is in the submission, then submit
@@ -68,6 +69,22 @@ def audit_products(app_id):
             elif verdict == "blocking":
                 out["blocking"].append(("sub", a.get("productId"), a.get("state")))
     return out
+
+
+def read_products(app_id, ignore=()):
+    """Return (products, groups) to submit, or None if a product is blocking."""
+    products = audit_products(app_id)
+    print(f"products: {len(products['ready_iaps'])} IAP(s) and "
+          f"{len(products['ready_subs'])} subscription(s) ready")
+    blocking = [b for b in products["blocking"] if b[2] not in ignore]
+    if blocking:
+        print("not submittable (fix these first, usually missing metadata, "
+              "price, availability or review screenshot):")
+        for kind, pid, state in blocking:
+            print(f"  [{kind}] {pid}: {state}")
+        return None
+    return products, [(gid, v["id"]) for gid in products["group_ids"]
+                      if (v := versions.editable_version("group", gid))]
 
 
 def select_version(app_id, version_id=None):
@@ -249,29 +266,24 @@ def run(app_id, release_type, earliest_date=None, version_id=None, dry_run=False
         raise SystemExit(f"no valid App Store build for version {va['versionString']}")
     print(f"build {build['attributes']['version']} ({build['id']})")
 
-    products = audit_products(app_id)
-    print(f"products: {len(products['ready_iaps'])} IAP(s) and "
-          f"{len(products['ready_subs'])} subscription(s) ready")
-    if products["blocking"]:
-        print("not submittable (fix these first, usually missing metadata, "
-              "price, availability or review screenshot):")
-        for kind, pid, state in products["blocking"]:
-            print(f"  [{kind}] {pid}: {state}")
+    stuck = stuck_submissions(app_id, platform, v_id)
+    # Accepted in the stuck submission, only waiting for the app version.
+    ready = read_products(app_id, ignore=("PENDING_BINARY_APPROVAL",) if stuck else ())
+    if ready is None:
         return 2
-    groups = [(gid, v["id"]) for gid in products["group_ids"]
-              if (v := versions.editable_version("group", gid))]
+    products, groups = ready
 
     drafts = open_drafts(app_id, platform)
     if drafts:
         raise SystemExit(f"open draft submission(s) for {platform}: {', '.join(drafts)}\n"
                          "finish or remove them in App Store Connect first; nothing was changed")
-    stuck = stuck_submissions(app_id, platform, v_id)
-    items = 1 + len(products["ready_iaps"]) + len(products["ready_subs"]) + len(groups)
     if dry_run:
+        items = 1 + len(products["ready_iaps"]) + len(products["ready_subs"]) + len(groups)
+        plan = f"{items} item(s) ({len(groups)} subscription group version(s))"
         for sid in stuck:
             print(f"would cancel stuck submission {sid}")
-        print(f"would attach the build, create a submission with {items} item(s) "
-              f"({len(groups)} subscription group version(s)), and submit")
+            plan = "the version and everything that is ready after the cancel"
+        print(f"would attach the build, create a submission with {plan}, and submit")
         print("dry run: nothing changed")
         return 0
 
@@ -287,15 +299,21 @@ def run(app_id, release_type, earliest_date=None, version_id=None, dry_run=False
         print("build attached")
     changed = f"build {build['id']} is attached to version {v_id}"
 
-    for sid in stuck:
-        # A rejected version stays bound to its old submission, which can no
-        # longer be submitted. Cancel it and start a fresh one.
-        try:
+    try:
+        for sid in stuck:
+            # A rejected version stays bound to its old submission, which can no
+            # longer be submitted. Cancel it and start a fresh one.
             cancel_and_wait(sid)
-        except (SystemExit, RuntimeError) as exc:
-            raise SystemExit(f"{exc}\nalready changed: {changed}") from None
-        print(f"cancelled stuck submission {sid}")
-        changed += f", submission {sid} was cancelled"
+            print(f"cancelled stuck submission {sid}")
+            changed += f", submission {sid} was cancelled"
+        if stuck:
+            ready = read_products(app_id)
+    except (SystemExit, RuntimeError) as exc:
+        raise SystemExit(f"{exc}\nalready changed: {changed}") from None
+    if ready is None:
+        print(f"no new submission was created; already changed: {changed}")
+        return 2
+    products, groups = ready
 
     code, body = client.request("POST", "/v1/reviewSubmissions", {"data": {
         "type": "reviewSubmissions", "attributes": {"platform": platform},
