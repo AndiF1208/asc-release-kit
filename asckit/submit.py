@@ -56,7 +56,7 @@ def audit_products(app_id):
         if verdict == "ready":
             out["ready_iaps"].append((item["id"], a.get("productId")))
         elif verdict == "blocking":
-            out["blocking"].append(("iap", a.get("productId"), a.get("state")))
+            out["blocking"].append(("iap", item["id"], a.get("productId"), a.get("state")))
     groups = client.get_all(f"/apps/{app_id}/subscriptionGroups", {"limit": 200})
     for g in groups["data"]:
         out["group_ids"].append(g["id"])
@@ -67,22 +67,41 @@ def audit_products(app_id):
             if verdict == "ready":
                 out["ready_subs"].append((s["id"], a.get("productId")))
             elif verdict == "blocking":
-                out["blocking"].append(("sub", a.get("productId"), a.get("state")))
+                out["blocking"].append(("sub", s["id"], a.get("productId"), a.get("state")))
     return out
 
 
-def read_products(app_id, ignore=()):
-    """Return (products, groups) to submit, or None if a product is blocking."""
+def submission_versions(submission_id):
+    """IDs of the IAP and subscription versions a submission still holds."""
+    rows = client.get_all(f"/reviewSubmissions/{submission_id}/items", {
+        "include": "inAppPurchaseVersion,subscriptionVersion", "limit": 200})["data"]
+    return {rel["data"]["id"] for i in rows if i["attributes"].get("state") != "REMOVED"
+            for name, rel in (i.get("relationships") or {}).items()
+            if name in ("inAppPurchaseVersion", "subscriptionVersion") and rel.get("data")}
+
+
+def read_products(app_id, stuck=()):
+    """Return (products, groups) to submit, or None if a product is blocking.
+
+    Before the stuck submissions are cancelled, groups stays empty and products
+    accepted in them, only waiting for the app version, are not blocking.
+    """
     products = audit_products(app_id)
     print(f"products: {len(products['ready_iaps'])} IAP(s) and "
           f"{len(products['ready_subs'])} subscription(s) ready")
-    blocking = [b for b in products["blocking"] if b[2] not in ignore]
+    blocking = products["blocking"]
+    if stuck and any(b[3] == "PENDING_BINARY_APPROVAL" for b in blocking):
+        held = set().union(*map(submission_versions, stuck))
+        blocking = [b for b in blocking if b[3] != "PENDING_BINARY_APPROVAL"
+                    or held.isdisjoint(v["id"] for v in versions.list_versions(*b[:2]))]
     if blocking:
         print("not submittable (fix these first, usually missing metadata, "
               "price, availability or review screenshot):")
-        for kind, pid, state in blocking:
+        for kind, _, pid, state in blocking:
             print(f"  [{kind}] {pid}: {state}")
         return None
+    if stuck:
+        return products, []
     return products, [(gid, v["id"]) for gid in products["group_ids"]
                       if (v := versions.editable_version("group", gid))]
 
@@ -267,8 +286,7 @@ def run(app_id, release_type, earliest_date=None, version_id=None, dry_run=False
     print(f"build {build['attributes']['version']} ({build['id']})")
 
     stuck = stuck_submissions(app_id, platform, v_id)
-    # Accepted in the stuck submission, only waiting for the app version.
-    ready = read_products(app_id, ignore=("PENDING_BINARY_APPROVAL",) if stuck else ())
+    ready = read_products(app_id, stuck)
     if ready is None:
         return 2
     products, groups = ready

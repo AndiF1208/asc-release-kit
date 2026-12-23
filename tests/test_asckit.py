@@ -102,7 +102,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(out["ready_iaps"], [("i1", "pro")])
         self.assertEqual(out["ready_subs"], [("s1", "monthly")])
         self.assertEqual(out["group_ids"], ["g1"])
-        self.assertEqual(out["blocking"], [("iap", "tips", "MISSING_METADATA")])
+        self.assertEqual(out["blocking"], [("iap", "i3", "tips", "MISSING_METADATA")])
 
     def test_submit_aborts_on_blocking_product_without_writing(self):
         version = {"id": "v1", "attributes": {
@@ -298,8 +298,12 @@ class SubmitWriteTest(unittest.TestCase):
 class ResubmitTest(unittest.TestCase):
     """submit.run() while a rejected submission "old" still holds the version."""
 
-    def resubmit(self, before, after, group_before="REJECTED", dry_run=False):
-        """Product i1 and group g1 change state once "old" is cancelled."""
+    def resubmit(self, before, after, dry_run=False, held=("iv1", "ACCEPTED"),
+                 cancels=True):
+        """Product i1 changes state once "old" is cancelled.
+
+        held is the IAP version in "old" and the state of its item.
+        """
         self.writes, cancelled = [], []
 
         def get_all(url, params=None):
@@ -307,6 +311,12 @@ class ResubmitTest(unittest.TestCase):
                 stuck = params["filter[state]"] == "UNRESOLVED_ISSUES"
                 return {"data": [{"id": "old", "relationships": {"appStoreVersionForReview": {
                     "data": {"id": "v1"}}}}] if stuck else []}
+            if url == "/reviewSubmissions/old/items":
+                self.assertIn("inAppPurchaseVersion", params["include"])
+                return {"data": [
+                    {"id": "o1", "attributes": {"state": "REJECTED"}, "relationships": {}},
+                    {"id": "o2", "attributes": {"state": held[1]}, "relationships": {
+                        "inAppPurchaseVersion": {"data": {"id": held[0]}}}}]}
             return {"data": {
                 "/apps/1/inAppPurchasesV2": [{"id": "i1", "attributes": {
                     "productId": "pro", "state": after if cancelled else before}}],
@@ -319,9 +329,10 @@ class ResubmitTest(unittest.TestCase):
 
         def request(method, url, body=None, params=None):
             if method == "GET":
-                state = "REJECTED" if cancelled else group_before
+                if "Groups" in url:
+                    self.assertTrue(cancelled, "group version read before the cancel")
                 return 200, {"data": [{"id": "gv1" if "Groups" in url else "iv1",
-                                       "attributes": {"state": state}}]}
+                                       "attributes": {"state": "REJECTED"}}]}
             self.writes.append((method, url, body))
             new_id = f"item-{self.items()[-1]}" if url.endswith("Items") else "new"
             return 200, {"data": {"id": new_id}}
@@ -337,7 +348,7 @@ class ResubmitTest(unittest.TestCase):
                 mock.patch.object(submit, "cancel_and_wait", side_effect=cancelled.append), \
                 redirect_stdout(io.StringIO()) as out:
             code = submit.run("1", "MANUAL", dry_run=dry_run)
-        self.assertEqual(cancelled, [] if dry_run else ["old"])
+        self.assertEqual(cancelled, ["old"] if cancels and not dry_run else [])
         return code, out.getvalue()
 
     def items(self):
@@ -347,12 +358,21 @@ class ResubmitTest(unittest.TestCase):
                 if name != "reviewSubmission"]
 
     def test_accepted_items_are_submitted_again(self):
-        code, _ = self.resubmit("WAITING_FOR_REVIEW", "READY_TO_SUBMIT", "ACCEPTED")
+        code, _ = self.resubmit("WAITING_FOR_REVIEW", "READY_TO_SUBMIT")
         self.assertEqual((code, self.items()), (0, ["v1", "iv1", "gv1"]))
 
     def test_pending_binary_approval_does_not_stop_a_resubmit(self):
         code, _ = self.resubmit("PENDING_BINARY_APPROVAL", "READY_TO_SUBMIT")
         self.assertEqual((code, self.items()), (0, ["v1", "iv1", "gv1"]))
+
+    def test_pending_product_outside_the_stuck_submission_stops_before_writing(self):
+        for held in (("other", "ACCEPTED"), ("iv1", "REMOVED")):
+            for dry_run in (False, True):
+                with self.subTest(held=held, dry_run=dry_run):
+                    code, out = self.resubmit("PENDING_BINARY_APPROVAL", "READY_TO_SUBMIT",
+                                              dry_run=dry_run, held=held, cancels=False)
+                    self.assertEqual((code, self.writes), (2, []))
+                    self.assertIn("pro: PENDING_BINARY_APPROVAL", out)
 
     def test_product_blocking_after_cancel_stops_before_new_submission(self):
         code, out = self.resubmit("APPROVED", "MISSING_METADATA")
