@@ -2,16 +2,21 @@
 
 [![CI](https://github.com/AndiF1208/asc-release-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/AndiF1208/asc-release-kit/actions/workflows/ci.yml)
 
-**Submit an iOS app version together with all of its in-app purchases and
-subscriptions, fix IAP review screenshot `IMAGE_INCORRECT_DIMENSIONS` errors,
-and clear stuck or rejected review submissions from the command line, using
-the App Store Connect API.**
+asc-release-kit is a command-line tool for indie iOS and macOS developers and
+small teams. An App Store Connect in-app purchase that is missing from the
+submission is not reviewed with the app version, so this tool uses the App
+Store Connect API to submit in-app purchases for review together with the
+version, subscriptions included. It also checks review screenshots for the
+causes of `IMAGE_INCORRECT_DIMENSIONS` and clears stuck review submissions.
+
+```bash
+git clone https://github.com/AndiF1208/asc-release-kit.git && cd asc-release-kit
+```
 
 ## Contents
 
 - [What it does](#what-it-does)
 - [Why it exists](#why-it-exists)
-- [Who it's for](#who-its-for)
 - [Installation](#installation)
 - [Usage](#usage)
 - [Configuration reference](#configuration-reference)
@@ -35,8 +40,8 @@ the App Store Connect API.**
 - **`products`** lists every in-app purchase and subscription of an app with
   its state and review screenshot state.
 - **`status`** shows, per app and platform, the newest version state and the
-  newest review submission, and flags rejected versions and stuck
-  submissions.
+  most recently submitted review submission, and flags rejected versions and
+  stuck submissions.
 - **`cancel`** cancels a review submission by ID (only with `--yes`).
 - **`apps`** lists the apps your API key can see, with app IDs and bundle IDs.
 
@@ -47,23 +52,16 @@ to `inAppPurchaseAppStoreReviewScreenshots` and
 
 ## Why it exists
 
-These are the App Store Connect problems that cost a review round-trip each
-time, and what the tool does about them:
+Common submission problems and what the tool does about them:
 
 | Problem | What you see | What the tool does |
 |---|---|---|
 | An in-app purchase is not part of the submission | The app is reviewed without it, or review asks for it | `submit` adds every ready IAP, subscription and editable group version to the submission and refuses to submit if any of them is missing |
-| A product is incomplete | Product state `MISSING_METADATA` | `submit` stops before writing and lists the product; `products` shows it |
+| A product is incomplete | Product state `MISSING_METADATA` | `submit` stops before creating a submission and lists the product; `products` shows it |
 | Review screenshot has the wrong size or an alpha channel | Upload returns success, asset later fails with `IMAGE_INCORRECT_DIMENSIONS` | `check-screenshot` catches it offline; `upload-screenshot` waits for the result |
 | An old screenshot still occupies the slot | `STATE_ERROR` / "Screenshot already exists" on upload | `upload-screenshot` removes the existing review screenshot before uploading |
-| A rejected version is tied to a dead submission | Submission stuck in `UNRESOLVED_ISSUES`, "Version is not ready to be submitted yet" | `submit` cancels the submission linked to this version, waits until it is gone, and creates a fresh one; `cancel` does it by hand |
+| A rejected version is tied to a dead submission | Submission stuck in `UNRESOLVED_ISSUES`, "Version is not ready to be submitted yet" | `submit` cancels the submission linked to this version, waits until the cancel has finished, checks the products again and creates a new one; `cancel` does it by hand |
 | First subscription of a new group | Submit fails asking for the subscription group version | `submit` adds editable subscription-group versions automatically |
-
-## Who it's for
-
-Indie iOS and macOS developers and small teams who ship apps with in-app
-purchases or subscriptions and want a repeatable, scriptable submission step
-instead of clicking through App Store Connect for every release.
 
 ## Installation
 
@@ -76,10 +74,8 @@ instead of clicking through App Store Connect for every release.
 
 ### 1. Clone
 
-```bash
-git clone https://github.com/AndiF1208/asc-release-kit.git
-cd asc-release-kit
-```
+Run the command at the top of this page. The next steps run inside the
+`asc-release-kit` folder.
 
 ### 2. Install the dependencies
 
@@ -97,7 +93,8 @@ resolved by pip.
 1. In App Store Connect open **Users and Access → Integrations → App Store
    Connect API** and select **Team Keys** (individual keys have no issuer ID
    and are not supported). Only the Account Holder or an Admin can generate
-   Team Keys.
+   Team Keys. If your team has never used the API, the Account Holder must
+   first click **Request Access** there.
 2. Generate a key with **App Manager** access.
 3. Download the `.p8` file (Apple lets you download it only once) and note
    the **Key ID** and the **Issuer ID** shown above the key list.
@@ -236,7 +233,8 @@ The API does not expose rejection text; read it in App Store Connect under App R
 ```
 
 It reads all versions and all review submissions of the app and prints the
-newest of each per platform.
+newest version and the most recently submitted review submission per
+platform. An open draft may not be shown.
 
 ### `cancel` - clear a stuck review submission
 
@@ -290,7 +288,7 @@ Exit codes:
 |---|---|
 | `0` | submitted, already waiting for review, or dry run finished |
 | `1` | stopped with a message (no editable version, no valid build, release type mismatch, open draft, API error) |
-| `2` | a product is not submittable (for example `MISSING_METADATA`); nothing was written |
+| `2` | a product is not submittable (for example `MISSING_METADATA`), or invalid command-line arguments; nothing was written unless the output says what was already changed |
 | `3` | an item could not be added or is missing from the submission; the new submission is left open as a draft and not submitted |
 
 ## Configuration reference
@@ -310,46 +308,55 @@ have bearer tokens removed.
 
 ## Troubleshooting and FAQ
 
-**How do I make sure my in-app purchases are reviewed with the app?**
-The first in-app purchase or subscription of an app has to be submitted
-together with an app version; later ones can also go in on their own.
-`asckit submit` adds every ready
-product to that submission, reads the submission back, and refuses to
-submit if any item is missing.
+**Why can't I submit my in-app purchase on its own?**
+The first in-app purchase of each type (consumable, non-consumable,
+auto-renewable subscription, non-renewing subscription) has to be submitted
+together with a new app version; later ones of an approved type can go in
+without one if the app has an approved version. `python -m asckit submit`
+adds every ready product to the submission of the version, reads the
+submission back, and does not submit if any item is missing.
 
-**Why is my in-app purchase stuck in `MISSING_METADATA`?**
-Usually a required field is still empty, such as a localization, a price,
-availability, or the review screenshot; for a subscription, also check the
-localization of its subscription group. App Store Connect shows which field
-is missing on the product page. Run `asckit products APP_ID` to see which
-products are affected.
+**Why is my in-app purchase stuck in Missing Metadata?**
+The state `MISSING_METADATA` usually means that a localization, the price,
+the availability or the review screenshot is still missing. Run
+`python -m asckit products APP_ID` to see which products are affected.
 
-**What does `IMAGE_INCORRECT_DIMENSIONS` mean for an IAP review screenshot?**
+**Why does my review screenshot fail or show wrong dimensions?**
 Apple processes the image after the upload call has already succeeded and
-then rejects it. Common causes are a size that is not a real device
-screenshot size and an alpha channel (frequent with headless-browser
-captures). Run `asckit check-screenshot file.png` before uploading.
+can then fail it with `IMAGE_INCORRECT_DIMENSIONS`. Common causes are a size
+that is not on Apple's list and an alpha channel (frequent with
+headless-browser captures). Run `python -m asckit check-screenshot file.png`
+before uploading.
 
-**What screenshot sizes are accepted?**
-The offline check accepts current iPhone sizes (for example 1320x2868,
-1290x2796, 1284x2778, 1242x2688, 1242x2208), iPad sizes (for example
-2064x2752, 2048x2732, 1668x2388) and Mac sizes (1280x800, 1440x900,
-2560x1600, 2880x1800), in portrait or landscape. The full list is
-`ACCEPTED_SIZES` in `asckit/screenshots.py`.
+**What size must an in-app purchase review screenshot have?**
+Any size in Apple's
+[screenshot specifications](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications)
+that your app supports: for example 1320x2868, 1206x2622 or 1242x2208 for
+iPhone and 2064x2752, 2048x2732 or 1668x2420 for iPad, in portrait or
+landscape, and 1280x800, 1440x900, 2560x1600 or 2880x1800 for Mac, in
+landscape only. The offline check uses the list `ACCEPTED_SIZES` in
+`asckit/screenshots.py`.
 
-**How do I resubmit after a rejection?**
-Upload a new build if needed, fix the issue, then run
-`asckit submit APP_ID --release-type ...`. It cancels the old
-`UNRESOLVED_ISSUES` submission of that version, waits until the cancel has
-finished, and creates a fresh one. Rejected IAPs and subscriptions are added
-to the new submission automatically.
+**How do I resubmit after a rejection, and do I need a new build?**
+Fix the issue, upload a new build if the app itself has to change, then run
+`python -m asckit submit APP_ID --release-type ...`, which attaches the
+newest valid build of that version. It cancels the old `UNRESOLVED_ISSUES`
+submission of the version, waits until the cancel has finished, checks the
+products again and creates a new submission with every ready product,
+including rejected ones. If a product is not submittable after the cancel,
+it stops without creating a new submission.
+
+**How do I fix a stuck review submission?**
+`python -m asckit status APP_ID` lists submissions in `UNRESOLVED_ISSUES`
+with their ID, and `python -m asckit cancel SUBMISSION_ID --yes` cancels one.
+`submit` does this itself for the version it submits.
 
 **`submit` says "expected exactly one editable version, found 0".**
 There is no version in `PREPARE_FOR_SUBMISSION`, `REJECTED`,
 `DEVELOPER_REJECTED`, `METADATA_REJECTED`, `INVALID_BINARY` or
-`WAITING_FOR_REVIEW`. Create the
-new version in App Store Connect first. If it found more than one, pass
-`--version-id`.
+`WAITING_FOR_REVIEW`. If the version is `READY_FOR_REVIEW`, it is in an open
+draft submission: finish or remove that draft first; otherwise create the new
+version in App Store Connect. If it found more than one, pass `--version-id`.
 
 **`submit` says "no valid App Store build for version X".**
 No build for that platform is processed, unexpired and eligible for the App
@@ -394,3 +401,5 @@ git-ignored).
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+Independent project, not affiliated with or endorsed by Apple. App Store, iPhone, iPad, Mac and Xcode are trademarks of Apple Inc., registered in the U.S. and other countries and regions.
