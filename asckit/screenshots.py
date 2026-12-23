@@ -14,16 +14,23 @@ import time
 
 from . import client, versions
 
-# Portrait and landscape sizes Apple accepts for iPhone, iPad and Mac
-# screenshots. Any of them works as an IAP review screenshot.
+# Sizes Apple accepts for iPhone, iPad and Mac screenshots. Any of them works
+# as an IAP review screenshot.
 ACCEPTED_SIZES = {
-    (1320, 2868), (1290, 2796), (1284, 2778), (1242, 2688), (1179, 2556),
-    (1170, 2532), (1125, 2436), (1242, 2208), (1080, 1920), (750, 1334),
-    (2064, 2752), (2048, 2732), (1668, 2388), (1668, 2224), (1640, 2360),
-    (1488, 2266), (1620, 2160), (1536, 2048),
-    (1280, 800), (1440, 900), (2560, 1600), (2880, 1800),
+    (1398, 2034), (2007, 2853), (1320, 2868), (1290, 2796), (1260, 2736),
+    (1284, 2778), (1242, 2688), (1206, 2622), (1179, 2556), (1170, 2532),
+    (1125, 2436), (1080, 2340), (1242, 2208), (750, 1334), (640, 1136),
+    (640, 960), (2064, 2752), (2048, 2732), (1668, 2420), (1668, 2388),
+    (1668, 2224), (1640, 2360), (1512, 2316), (1488, 2266), (1536, 2048),
+    (768, 1024),
 }
 ACCEPTED_SIZES |= {(h, w) for (w, h) in ACCEPTED_SIZES}
+# Listed in one orientation only: sizes without status bar, and Mac.
+ACCEPTED_SIZES |= {
+    (640, 1096), (1136, 600), (640, 920), (960, 600),
+    (1536, 2008), (2048, 1496), (768, 1004), (1024, 748),
+    (1280, 800), (1440, 900), (2560, 1600), (2880, 1800),
+}
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # PNG colour types: 4 = grey + alpha, 6 = RGB + alpha
