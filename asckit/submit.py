@@ -43,55 +43,47 @@ def classify(state):
 
 
 def audit_products(app_id):
-    """Return dict with lists ready_iaps, ready_subs, group_ids, blocking.
+    """Return ready items, blocking products and subscription group IDs.
 
     Rejected products count as ready: Apple's retry path is attaching their
     still-editable version to the next submission.
     """
-    out = {"ready_iaps": [], "ready_subs": [], "group_ids": [], "blocking": []}
-    iaps = client.get_all(f"/apps/{app_id}/inAppPurchasesV2", {"limit": 200})
-    for item in iaps["data"]:
-        a = item["attributes"]
-        verdict = classify(a.get("state"))
+    iaps, groups = (client.get_all(f"/apps/{app_id}/{path}", {"limit": 200})["data"]
+                    for path in ("inAppPurchasesV2", "subscriptionGroups"))
+    rows = [("iap", item) for item in iaps]
+    for group in groups:
+        subs = client.get_all(f"/subscriptionGroups/{group['id']}/subscriptions", {"limit": 200})
+        rows.extend(("sub", item) for item in subs["data"])
+    ready, blocking = [], []
+    for kind, item in rows:
+        attrs = item["attributes"]
+        state = attrs.get("state")
+        verdict = classify(state)
         if verdict == "ready":
-            out["ready_iaps"].append((item["id"], a.get("productId")))
+            ready.append((kind, item["id"], attrs.get("productId"), None))
         elif verdict == "blocking":
-            out["blocking"].append(("iap", item["id"], a.get("productId"), a.get("state")))
-    groups = client.get_all(f"/apps/{app_id}/subscriptionGroups", {"limit": 200})
-    for g in groups["data"]:
-        out["group_ids"].append(g["id"])
-        subs = client.get_all(f"/subscriptionGroups/{g['id']}/subscriptions", {"limit": 200})
-        for s in subs["data"]:
-            a = s["attributes"]
-            verdict = classify(a.get("state"))
-            if verdict == "ready":
-                out["ready_subs"].append((s["id"], a.get("productId")))
-            elif verdict == "blocking":
-                out["blocking"].append(("sub", s["id"], a.get("productId"), a.get("state")))
-    return out
-
-
-def submission_versions(submission_id):
-    """IDs of the IAP and subscription versions a submission still holds."""
-    rows = client.get_all(f"/reviewSubmissions/{submission_id}/items", {
-        "include": "inAppPurchaseVersion,subscriptionVersion", "limit": 200})["data"]
-    return {rel["data"]["id"] for i in rows if i["attributes"].get("state") != "REMOVED"
-            for name, rel in (i.get("relationships") or {}).items()
-            if name in ("inAppPurchaseVersion", "subscriptionVersion") and rel.get("data")}
+            blocking.append((kind, item["id"], attrs.get("productId"), state))
+    return ready, blocking, [group["id"] for group in groups]
 
 
 def read_products(app_id, stuck=()):
-    """Return (products, groups) to submit, or None if a product is blocking.
+    """Return cart items as (kind, parent ID, label, version ID), or None if blocked.
 
-    Before the stuck submissions are cancelled, groups stays empty and products
-    accepted in them, only waiting for the app version, are not blocking.
+    Defer group versions until after cancellation. Pending products the stuck
+    submissions still hold are only waiting for the app version.
     """
-    products = audit_products(app_id)
-    print(f"products: {len(products['ready_iaps'])} IAP(s) and "
-          f"{len(products['ready_subs'])} subscription(s) ready")
-    blocking = products["blocking"]
+    ready, blocking, group_ids = audit_products(app_id)
+    iaps = sum(kind == "iap" for kind, _, _, _ in ready)
+    print(f"products: {iaps} IAP(s) and {len(ready) - iaps} subscription(s) ready")
     if stuck and any(b[3] == "PENDING_BINARY_APPROVAL" for b in blocking):
-        held = set().union(*map(submission_versions, stuck))
+        names = ("inAppPurchaseVersion", "subscriptionVersion")
+        held = set()
+        for sid in stuck:
+            rows = client.get_all(f"/reviewSubmissions/{sid}/items", {
+                "include": ",".join(names), "limit": 200})["data"]
+            held.update(rel["data"]["id"] for i in rows if i["attributes"].get("state") != "REMOVED"
+                        for name, rel in (i.get("relationships") or {}).items()
+                        if name in names and rel.get("data"))
         blocking = [b for b in blocking if b[3] != "PENDING_BINARY_APPROVAL"
                     or held.isdisjoint(v["id"] for v in versions.list_versions(*b[:2]))]
     if blocking:
@@ -100,10 +92,10 @@ def read_products(app_id, stuck=()):
         for kind, _, pid, state in blocking:
             print(f"  [{kind}] {pid}: {state}")
         return None
-    if stuck:
-        return products, []
-    return products, [(gid, v["id"]) for gid in products["group_ids"]
-                      if (v := versions.editable_version("group", gid))]
+    if not stuck:
+        ready.extend(("group", None, gid, v["id"]) for gid in group_ids
+                     if (v := versions.editable_version("group", gid)))
+    return ready
 
 
 def select_version(app_id, version_id=None):
@@ -172,11 +164,6 @@ def stuck_submissions(app_id, platform, version_id):
     return out
 
 
-def open_drafts(app_id, platform):
-    """Submissions that were created but never submitted."""
-    return [s["id"] for s in _submissions(app_id, platform, "READY_FOR_REVIEW")]
-
-
 def cancel_submission(submission_id):
     return client.request("PATCH", f"/v1/reviewSubmissions/{submission_id}", {"data": {
         "type": "reviewSubmissions", "id": submission_id, "attributes": {"canceled": True}}})
@@ -218,26 +205,23 @@ def _added(code, body, kind, label, item_ids, failed):
         print(f"  added [{kind}] {label}")
 
 
-def _fill_and_submit(sub_id, v_id, products, groups, release_type, earliest_date):
+def _fill_and_submit(sub_id, v_id, products, release_type, earliest_date):
     item_ids, failed = [], []
     code, body = client.request("POST", "/v1/reviewSubmissionItems", {"data": {
         "type": "reviewSubmissionItems", "relationships": {
             "appStoreVersion": {"data": {"type": "appStoreVersions", "id": v_id}},
             "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": sub_id}}}}})
     _added(code, body, "version", v_id, item_ids, failed)
-    for kind, key in (("iap", "ready_iaps"), ("sub", "ready_subs")):
-        for pid_id, pid in products[key]:
-            vid, how = versions.ensure_version(kind, pid_id)
+    for kind, parent_id, label, vid in products:
+        if kind != "group":
+            vid, how = versions.ensure_version(kind, parent_id)
             if not vid:
-                failed.append((kind, pid, how))
+                failed.append((kind, label, how))
                 continue
-            code, body = versions.attach_version_item(sub_id, kind, vid)
-            _added(code, body, kind, pid, item_ids, failed)
-    for gid, gvid in groups:
-        code, body = versions.attach_version_item(sub_id, "group", gvid)
-        _added(code, body, "group", gid, item_ids, failed)
+        code, body = versions.attach_version_item(sub_id, kind, vid)
+        _added(code, body, kind, label, item_ids, failed)
 
-    expected = 1 + len(products["ready_iaps"]) + len(products["ready_subs"]) + len(groups)
+    expected = 1 + len(products)
     rows = client.get_all(f"/reviewSubmissions/{sub_id}/items", {"limit": 200})["data"]
     present = {i["id"] for i in rows
                if (i.get("attributes") or {}).get("state") == "READY_FOR_REVIEW"}
@@ -289,15 +273,14 @@ def run(app_id, release_type, earliest_date=None, version_id=None, dry_run=False
     ready = read_products(app_id, stuck)
     if ready is None:
         return 2
-    products, groups = ready
 
-    drafts = open_drafts(app_id, platform)
+    drafts = [s["id"] for s in _submissions(app_id, platform, "READY_FOR_REVIEW")]
     if drafts:
         raise SystemExit(f"open draft submission(s) for {platform}: {', '.join(drafts)}\n"
                          "finish or remove them in App Store Connect first; nothing was changed")
     if dry_run:
-        items = 1 + len(products["ready_iaps"]) + len(products["ready_subs"]) + len(groups)
-        plan = f"{items} item(s) ({len(groups)} subscription group version(s))"
+        groups = sum(kind == "group" for kind, _, _, _ in ready)
+        plan = f"{1 + len(ready)} item(s) ({groups} subscription group version(s))"
         for sid in stuck:
             print(f"would cancel stuck submission {sid}")
             plan = "the version and everything that is ready after the cancel"
@@ -331,7 +314,6 @@ def run(app_id, release_type, earliest_date=None, version_id=None, dry_run=False
     if ready is None:
         print(f"no new submission was created; already changed: {changed}")
         return 2
-    products, groups = ready
 
     code, body = client.request("POST", "/v1/reviewSubmissions", {"data": {
         "type": "reviewSubmissions", "attributes": {"platform": platform},
@@ -342,6 +324,6 @@ def run(app_id, release_type, earliest_date=None, version_id=None, dry_run=False
     sub_id = body["data"]["id"]
     print(f"submission {sub_id}")
     try:
-        return _fill_and_submit(sub_id, v_id, products, groups, release_type, earliest_date)
+        return _fill_and_submit(sub_id, v_id, ready, release_type, earliest_date)
     except RuntimeError as exc:
         raise SystemExit(f"{client.redact(str(exc))}\n{_draft_note(sub_id)}") from None
